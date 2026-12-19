@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/pyrite-core", "crates/pyrite-native", "crates/pyrite-bench"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rennerdo30/pyrite"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"

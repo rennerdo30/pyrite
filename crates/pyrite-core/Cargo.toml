@@ -1,0 +1,9 @@
+[package]
+name = "pyrite-core"
+description = "Stable POD types and algorithms for pyrite (no FFI)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

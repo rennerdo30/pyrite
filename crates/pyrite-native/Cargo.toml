@@ -1,0 +1,17 @@
+[package]
+name = "pyrite-native"
+description = "C ABI cdylib loaded by the pyrite mod over Java FFM."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "pyrite_native"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pyrite-core = { path = "../pyrite-core" }
+
+[build-dependencies]
+cbindgen = { version = "0.29", default-features = false }

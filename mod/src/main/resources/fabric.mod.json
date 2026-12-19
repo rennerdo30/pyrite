@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "pyrite",
+  "version": "${version}",
+  "name": "Pyrite",
+  "description": "Moves hot client subsystems into a Rust native library over Java FFM.",
+  "authors": ["rennerdo30"],
+  "contact": { "sources": "https://github.com/rennerdo30/pyrite" },
+  "license": "MIT OR Apache-2.0",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["io.github.rennerdo30.pyrite.PyriteMod"]
+  },
+  "depends": {
+    "fabricloader": ">=0.20.1",
+    "minecraft": "~26.4.1",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
