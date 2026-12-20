@@ -81,7 +81,7 @@ pub fn compute(section: &PackedSection, flags: &[u8]) -> SectionMasks {
         air: air as u16,
         opaque: opaque as u16,
         face_full: face_full(&opaque_bits),
-        visibility: visibility(&opaque_bits, opaque),
+        visibility: compute_visibility_from_opaque(&opaque_bits, opaque),
     }
 }
 
@@ -144,7 +144,9 @@ fn face_full(opaque: &[u64; 64]) -> u8 {
     full
 }
 
-fn visibility(opaque: &[u64; 64], opaque_count: u32) -> u64 {
+/// Compute the 36-bit face-to-face visibility mask from a 64-word bitset of
+/// opaque blocks and its popcount.
+pub fn compute_visibility_from_opaque(opaque: &[u64; 64], opaque_count: u32) -> u64 {
     if opaque_count < 256 {
         return VIS_ALL;
     }

@@ -4,7 +4,10 @@
   "compatibilityLevel": "JAVA_25",
   "client": [
     "DebugScreenEntriesMixin",
-    "LevelChunkSectionMixin"
+    "LevelChunkSectionMixin",
+    "ModelManagerMixin",
+    "SectionCompilerMixin",
+    "WeightedVariantsAccessor"
   ],
   "injectors": {
     "defaultRequire": 1

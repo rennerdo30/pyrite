@@ -8,11 +8,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+typedef struct PyriteMeshQuad PyriteMeshQuad;
 
 /**
  * ABI version checked by the Java side at load time.
  */
-#define PYRITE_ABI_VERSION 2
+#define PYRITE_ABI_VERSION 3
 
 /**
  * `pyrite_section_put_wire` error: null pointer or bad store.
@@ -39,6 +40,15 @@
  */
 #define PYRITE_QUEUE_HEADER_SIZE 128
 
+/**
+ * Outcome flags returned from `PyriteStore::mesh_section`.
+ */
+#define MESH_FLAG_OVERFLOW 1
+
+#define MESH_FLAG_SECTION_MISSING 2
+
+#define MESH_FLAG_NO_MODELS 4
+
 typedef struct PyriteStore PyriteStore;
 
 /**
@@ -50,6 +60,55 @@ typedef struct PyriteQueueInfo {
   uint32_t capacity;
   uint32_t record_size;
 } PyriteQueueInfo;
+
+/**
+ * Input parameters for `pyrite_mesh_section`.
+ * `flags`: bit 0 = ambient occlusion, bit 1 = cutout leaves.
+ */
+typedef struct PyriteMeshParams {
+  int32_t x;
+  int32_t y;
+  int32_t z;
+  uint32_t flags;
+  float cardinal_light[6];
+} PyriteMeshParams;
+
+/**
+ * Describes one light section (2048-byte nibble array at `offset`, or `uniform`).
+ */
+typedef struct PyriteLightLayer {
+  uint8_t uniform;
+  uint8_t has_data;
+  uint16_t reserved;
+  uint32_t offset;
+} PyriteLightLayer;
+
+/**
+ * Caller-owned output buffers for `pyrite_mesh_section`.
+ */
+typedef struct PyriteMeshBuffers {
+  PyriteMeshQuad *quads;
+  uint32_t quads_cap;
+  uint32_t _pad0;
+  uint16_t *fallbacks;
+  uint32_t fallbacks_cap;
+  uint32_t _pad1;
+  uint16_t *entities;
+  uint32_t entities_cap;
+  uint32_t _pad2;
+} PyriteMeshBuffers;
+
+/**
+ * Output summary from `pyrite_mesh_section`.
+ * `flags`: bit 0 = overflowed, bit 1 = section missing, bit 2 = no models loaded.
+ */
+typedef struct PyriteMeshOut {
+  uint32_t quad_count;
+  uint32_t fallback_count;
+  uint32_t entity_count;
+  uint32_t flags;
+  uint64_t visibility;
+} PyriteMeshOut;
 
 /**
  * Counters reported to Java.
@@ -100,6 +159,68 @@ typedef struct PyriteSectionResult {
    */
   uint64_t visibility;
 } PyriteSectionResult;
+
+/**
+ * Per-block-state metadata exported once per model reload.
+ */
+typedef struct PyriteBlockInfo {
+  uint32_t variant_start;
+  uint16_t variant_count;
+  uint16_t flags;
+  uint8_t light_emission;
+  /**
+   * Quantized shade brightness: `255` = `1.0f`, `51` = `0.2f`.
+   */
+  uint8_t shade_brightness;
+  /**
+   * Non-zero id shared by blocks that skip faces against each other (glass, ice).
+   */
+  uint16_t skip_group;
+  uint32_t total_weight;
+} PyriteBlockInfo;
+
+/**
+ * One selectable model variant for a block state.
+ */
+typedef struct PyriteModelVariant {
+  uint32_t quad_start;
+  uint16_t quad_count;
+  uint16_t weight;
+} PyriteModelVariant;
+
+/**
+ * One baked quad reference.
+ *
+ * `layer_and_flags`: bits 0..1 = layer (0 solid, 1 cutout, 2 translucent);
+ * bit 2 = `is_cubic_face`; bits 3..6 = `quad_light_emission` (0..=15).
+ */
+typedef struct PyriteModelQuad {
+  uint32_t quad_handle;
+  uint8_t cull_face;
+  uint8_t direction;
+  uint8_t shade_face;
+  uint8_t layer_and_flags;
+  /**
+   * Constant `0x00RRGGBB` color, or `0xFF00_0000 | tint_index` for biome tint.
+   */
+  uint32_t tint_rgb;
+} PyriteModelQuad;
+
+/**
+ * One visible, culled, lit quad emitted by Rust.
+ *
+ * `pos_and_layer`: `x | (y << 4) | (z << 8) | (layer << 12)`.
+ * `brightness`: 4 per-vertex 8-bit brightness values (`v0` in low byte).
+ * `light_packed`: 4 per-vertex 16-bit light entries (`(block_smooth & 0xFF) | ((sky_smooth & 0xFF) << 8)`).
+ */
+typedef struct PyriteMeshQuad {
+  uint32_t pos_and_layer;
+  uint32_t quad_handle;
+  uint32_t state_id;
+  uint32_t color_rgb;
+  uint32_t brightness;
+  uint64_t light_packed;
+} PyriteMeshQuad;
 
 #ifdef __cplusplus
 extern "C" {
@@ -163,6 +284,37 @@ bool pyrite_store_queue(const struct PyriteStore *store, struct PyriteQueueInfo 
 void pyrite_store_set_state_flags(const struct PyriteStore *store,
                                   const uint8_t *flags,
                                   size_t len);
+
+/**
+ * Installs the flattened block-state model table used by `pyrite_mesh_section`.
+ * Returns false if any pointer is null for a non-zero length or any table range is invalid.
+ *
+ * # Safety
+ * Each non-empty pointer must reference the specified number of initialized elements.
+ */
+bool pyrite_store_set_models(const struct PyriteStore *store,
+                             const PyriteBlockInfo *blocks,
+                             size_t blocks_len,
+                             const PyriteModelVariant *variants,
+                             size_t variants_len,
+                             const PyriteModelQuad *quads,
+                             size_t quads_len);
+
+/**
+ * Meshes one mirrored chunk section into caller-provided buffers.
+ * `light_layers` holds 54 entries: 27 block light followed by 27 sky light,
+ * indexed `(dy + 1) * 9 + (dz + 1) * 3 + (dx + 1)`.
+ *
+ * # Safety
+ * All non-null pointers must satisfy their advertised lengths.
+ */
+bool pyrite_mesh_section(const struct PyriteStore *store,
+                         const struct PyriteMeshParams *params,
+                         const struct PyriteLightLayer *light_layers,
+                         const uint8_t *light_bytes,
+                         size_t light_bytes_len,
+                         const struct PyriteMeshBuffers *bufs,
+                         struct PyriteMeshOut *out);
 
 /**
  * Mirrors section `(x, y, z)` (section coordinates) from the network encoding

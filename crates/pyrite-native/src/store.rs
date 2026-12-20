@@ -2,8 +2,14 @@
 
 use crate::ring::{PyriteSectionResult, Ring};
 use pyrite_core::masks::{self, FLAG_AIR, FLAG_OPAQUE, VIS_ALL};
+use pyrite_core::mesh::{
+    self, LIGHT_GRID_LEN, LightSectionRef, MeshOut, MeshParams, MeshStats,
+    STATE_GRID_LEN, state_grid_idx,
+};
+use pyrite_core::model::{BLOCK_AIR, BLOCK_HAS_ENTITY, BlockInfo, ModelQuad, ModelTable, ModelVariant};
 use pyrite_core::wire::{self, WireError};
-use pyrite_core::{BlockStateId, PackedSection};
+use pyrite_core::{BlockStateId, PackedSection, SECTION_VOLUME};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -225,12 +231,27 @@ struct Job {
 struct Shared {
     sections: RwLock<ColumnMap>,
     flags: RwLock<Arc<Vec<u8>>>,
+    models: RwLock<Option<Arc<ModelTable>>>,
     ring: Ring,
     seq: AtomicU32,
     submitted: AtomicU64,
     completed: AtomicU64,
     shutdown: AtomicBool,
 }
+
+thread_local! {
+    static SCRATCH_STATES: RefCell<Box<[BlockStateId; STATE_GRID_LEN]>> =
+        RefCell::new(Box::new([0u32; STATE_GRID_LEN]));
+    static SCRATCH_CENTER: RefCell<Box<[BlockStateId; SECTION_VOLUME]>> =
+        RefCell::new(Box::new([0u32; SECTION_VOLUME]));
+    static SCRATCH_LIGHT: RefCell<Box<[u8; LIGHT_GRID_LEN]>> =
+        RefCell::new(Box::new([0u8; LIGHT_GRID_LEN]));
+}
+
+/// Outcome flags returned from `PyriteStore::mesh_section`.
+pub const MESH_FLAG_OVERFLOW: u32 = 1;
+pub const MESH_FLAG_SECTION_MISSING: u32 = 2;
+pub const MESH_FLAG_NO_MODELS: u32 = 4;
 
 pub struct PyriteStore {
     shared: Arc<Shared>,
@@ -262,6 +283,7 @@ impl PyriteStore {
         let shared = Arc::new(Shared {
             sections: RwLock::new(ColumnMap::new()),
             flags: RwLock::new(Arc::new(Vec::new())),
+            models: RwLock::new(None),
             ring: Ring::new(queue_capacity),
             seq: AtomicU32::new(0),
             submitted: AtomicU64::new(0),
@@ -283,6 +305,117 @@ impl PyriteStore {
 
     pub fn set_flags(&self, flags: &[u8]) {
         *lock(self.shared.flags.write()) = Arc::new(flags.to_vec());
+    }
+
+    /// Replaces the validated model table used by `mesh_section`.
+    pub fn set_models(&self, blocks: Vec<BlockInfo>, variants: Vec<ModelVariant>, quads: Vec<ModelQuad>) -> bool {
+        let Some(table) = ModelTable::new(blocks, variants, quads) else {
+            return false;
+        };
+        *lock(self.shared.models.write()) = Some(Arc::new(table));
+        true
+    }
+
+    /// Meshes one mirrored section into caller-provided buffers.
+    ///
+    /// Acquires only shared read locks to unpack the 20x20x20 neighborhood and
+    /// grab the immutable `Arc<ModelTable>`, releasing both before running the
+    /// mesher itself.
+    pub fn mesh_section(
+        &self,
+        params: &MeshParams,
+        block_lights: &[LightSectionRef<'_>; 27],
+        sky_lights: &[LightSectionRef<'_>; 27],
+        out: &mut MeshOut<'_>,
+    ) -> (MeshStats, u32) {
+        let Some(models) = lock(self.shared.models.read()).clone() else {
+            return (MeshStats { visibility: VIS_ALL, ..MeshStats::default() }, MESH_FLAG_NO_MODELS);
+        };
+
+        let key = (params.section_x, params.section_y, params.section_z);
+        SCRATCH_STATES.with(|sg_cell| {
+            SCRATCH_CENTER.with(|c_cell| {
+                SCRATCH_LIGHT.with(|lg_cell| {
+                    let mut sg = sg_cell.borrow_mut();
+                    let mut center_buf = c_cell.borrow_mut();
+                    let mut lg = lg_cell.borrow_mut();
+
+                    {
+                        let map = lock(self.shared.sections.read());
+                        let Some(center) = map.get(key) else {
+                            return (
+                                MeshStats { visibility: VIS_ALL, ..MeshStats::default() },
+                                MESH_FLAG_SECTION_MISSING,
+                            );
+                        };
+                        if let SectionRef::Uniform(st) = &center {
+                            let bi = models.block(*st);
+                            if (bi.flags & BLOCK_AIR) != 0 && (bi.flags & BLOCK_HAS_ENTITY) == 0 {
+                                return (MeshStats { visibility: VIS_ALL, ..MeshStats::default() }, 0);
+                            }
+                        }
+
+                        // Fill interior (2..18) from center.
+                        match center {
+                            SectionRef::Uniform(st) => {
+                                for y in 0..16usize {
+                                    for z in 0..16usize {
+                                        let base = state_grid_idx(2, y + 2, z + 2);
+                                        sg[base..base + 16].fill(st);
+                                    }
+                                }
+                            }
+                            SectionRef::Packed(arc) => {
+                                arc.unpack_all(&mut center_buf);
+                                for y in 0..16usize {
+                                    for z in 0..16usize {
+                                        let src = y * 256 + z * 16;
+                                        let dst = state_grid_idx(2, y + 2, z + 2);
+                                        sg[dst..dst + 16].copy_from_slice(&center_buf[src..src + 16]);
+                                    }
+                                }
+                            }
+                        }
+
+                        // Fill 2-block border from the 26 surrounding sections.
+                        for dy in -1..=1i32 {
+                            let (gy_start, by_start, len_y) = border_range(dy);
+                            for dz in -1..=1i32 {
+                                let (gz_start, bz_start, len_z) = border_range(dz);
+                                for dx in -1..=1i32 {
+                                    if dx == 0 && dy == 0 && dz == 0 {
+                                        continue;
+                                    }
+                                    let (gx_start, bx_start, len_x) = border_range(dx);
+                                    let nkey = (key.0 + dx, key.1 + dy, key.2 + dz);
+                                    match map.get(nkey) {
+                                        None => fill_box(&mut sg, gx_start, gy_start, gz_start, len_x, len_y, len_z, 0),
+                                        Some(SectionRef::Uniform(st)) => {
+                                            fill_box(&mut sg, gx_start, gy_start, gz_start, len_x, len_y, len_z, st);
+                                        }
+                                        Some(SectionRef::Packed(arc)) => {
+                                            arc.unpack_all(&mut center_buf);
+                                            for y in 0..len_y {
+                                                for z in 0..len_z {
+                                                    let src = (by_start + y) * 256 + (bz_start + z) * 16 + bx_start;
+                                                    let dst = state_grid_idx(gx_start, gy_start + y, gz_start + z);
+                                                    sg[dst..dst + len_x].copy_from_slice(&center_buf[src..src + len_x]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } // Read lock dropped before lighting unpack & meshing.
+
+                    mesh::fill_light_grid(block_lights, sky_lights, &mut lg);
+                    let stats = mesh::mesh_section(&sg, &lg, &models, params, out);
+                    let flags = if stats.overflowed { MESH_FLAG_OVERFLOW } else { 0 };
+                    (stats, flags)
+                })
+            })
+        })
     }
 
     /// Mirror one section from its network encoding. Returns the put sequence.
@@ -362,6 +495,36 @@ impl Drop for PyriteStore {
         lock(self.tx.lock()).take();
         if let Some(w) = lock(self.worker.lock()).take() {
             let _ = w.join();
+        }
+    }
+}
+
+/// Maps neighbor offset `d in -1..=1` to `(grid_start, section_start, len)`.
+#[inline]
+const fn border_range(d: i32) -> (usize, usize, usize) {
+    match d {
+        -1 => (0, 14, 2),
+        1 => (18, 0, 2),
+        _ => (2, 0, 16),
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn fill_box(
+    sg: &mut [BlockStateId; STATE_GRID_LEN],
+    gx: usize,
+    gy: usize,
+    gz: usize,
+    lx: usize,
+    ly: usize,
+    lz: usize,
+    val: BlockStateId,
+) {
+    for y in 0..ly {
+        for z in 0..lz {
+            let dst = state_grid_idx(gx, gy + y, gz + z);
+            sg[dst..dst + lx].fill(val);
         }
     }
 }

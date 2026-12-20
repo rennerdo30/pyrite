@@ -9,9 +9,13 @@ import java.lang.foreign.Arena;
 import java.lang.foreign.MemorySegment;
 import java.lang.foreign.ValueLayout;
 import java.lang.invoke.VarHandle;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongPredicate;
 
 import static java.lang.foreign.ValueLayout.JAVA_BYTE;
+import static java.lang.foreign.ValueLayout.JAVA_FLOAT;
 import static java.lang.foreign.ValueLayout.JAVA_INT;
 import static java.lang.foreign.ValueLayout.JAVA_LONG;
 import static java.lang.foreign.ValueLayout.JAVA_SHORT;
@@ -27,6 +31,7 @@ public final class PyriteCore implements AutoCloseable {
 	private static final VarHandle LONG = ValueLayout.JAVA_LONG.varHandle();
 
 	private final NativeBridge nb;
+	private final ReentrantReadWriteLock storeLock = new ReentrantReadWriteLock();
 	private final Arena arena = Arena.ofShared();
 	private Arena wireArena = Arena.ofConfined();
 	private MemorySegment wireBuf = wireArena.allocate(16 * 1024);
@@ -38,6 +43,7 @@ public final class PyriteCore implements AutoCloseable {
 	private long head;
 
 	private final LongOpenHashSet dirty = new LongOpenHashSet();
+	private final AtomicBoolean hasDirty = new AtomicBoolean();
 	/** Mirrored columns: column key -> (minY << 32) | section count. */
 	private final Long2LongOpenHashMap columns = new Long2LongOpenHashMap();
 	/** Latest put sequence per mirrored section. */
@@ -46,6 +52,15 @@ public final class PyriteCore implements AutoCloseable {
 	private final long[] recent = new long[32];
 	private int recentNext;
 	private int recentCount;
+	private final ThreadLocal<MeshBuffers> meshBuffers = ThreadLocal.withInitial(MeshBuffers::new);
+	private volatile boolean modelsLoaded;
+
+	private final LongAdder meshCalls = new LongAdder();
+	private final LongAdder meshFallbacks = new LongAdder();
+	private final LongAdder meshRustNanos = new LongAdder();
+	private final LongAdder meshEmitNanos = new LongAdder();
+	private final LongAdder meshQuads = new LongAdder();
+	private final LongAdder meshFallbackBlocks = new LongAdder();
 
 	private long puts;
 	private long putErrors;
@@ -163,16 +178,38 @@ public final class PyriteCore implements AutoCloseable {
 	public void markDirty(long key) {
 		synchronized (dirty) {
 			dirty.add(key);
+			hasDirty.set(true);
 		}
+	}
+
+	/** Thread-safe fast check: true if any section in the 3x3x3 neighborhood is dirty. */
+	public boolean isDirtyNear(int sx, int sy, int sz) {
+		if (!hasDirty.get()) return false;
+		synchronized (dirty) {
+			if (dirty.isEmpty()) {
+				hasDirty.set(false);
+				return false;
+			}
+			for (int dy = -1; dy <= 1; dy++) {
+				for (int dz = -1; dz <= 1; dz++) {
+					for (int dx = -1; dx <= 1; dx++) {
+						if (dirty.contains(key(sx + dx, sy + dy, sz + dz))) return true;
+					}
+				}
+			}
+		}
+		return false;
 	}
 
 	/** Re-mirrors dirty sections through {@code remirror}. Returns how many were processed. */
 	public int flushDirty(LongPredicate remirror) {
 		long[] keys;
 		synchronized (dirty) {
-			if (dirty.isEmpty()) return 0;
+			if (dirty.isEmpty()) {
+				hasDirty.set(false);
+				return 0;
+			}
 			keys = dirty.toLongArray();
-			dirty.clear();
 		}
 		for (long k : keys) {
 			if (putSeq.containsKey(k) && remirror.test(k)) {
@@ -180,6 +217,12 @@ public final class PyriteCore implements AutoCloseable {
 				recentNext = (recentNext + 1) & (recent.length - 1);
 				if (recentCount < recent.length) recentCount++;
 			}
+		}
+		synchronized (dirty) {
+			for (long k : keys) {
+				dirty.remove(k);
+			}
+			hasDirty.set(!dirty.isEmpty());
 		}
 		return keys.length;
 	}
@@ -242,6 +285,7 @@ public final class PyriteCore implements AutoCloseable {
 		nb.storeClear(store);
 		synchronized (dirty) {
 			dirty.clear();
+			hasDirty.set(false);
 		}
 		putSeq.clear();
 		results.clear();
@@ -257,6 +301,122 @@ public final class PyriteCore implements AutoCloseable {
 			nb.storeSetStateFlags(store, seg, flags.length);
 		}
 	}
+
+	/**
+	 * Installs the flattened block-state model table (raw byte arrays laid out
+	 * matching {@link NativeBridge#BLOCK_INFO}, {@link NativeBridge#MODEL_VARIANT},
+	 * and {@link NativeBridge#MODEL_QUAD}).
+	 */
+	public boolean setModels(byte[] blocks, int blocksLen, byte[] variants, int variantsLen, byte[] quads, int quadsLen) {
+		if (blocksLen < 0 || variantsLen < 0 || quadsLen < 0) {
+			throw new IllegalArgumentException("negative model table length");
+		}
+		long bBytes = blocksLen * NativeBridge.BLOCK_INFO.byteSize();
+		long vBytes = variantsLen * NativeBridge.MODEL_VARIANT.byteSize();
+		long qBytes = quadsLen * NativeBridge.MODEL_QUAD.byteSize();
+		if (blocks.length < bBytes || variants.length < vBytes || quads.length < qBytes) {
+			throw new IllegalArgumentException("model table buffer smaller than element count");
+		}
+		try (Arena tmp = Arena.ofConfined()) {
+			// Allocate using struct layouts so FFM satisfies Rust's 4-byte alignment requirements.
+			MemorySegment b = blocksLen == 0 ? MemorySegment.NULL : tmp.allocate(NativeBridge.BLOCK_INFO, blocksLen);
+			if (blocksLen > 0) MemorySegment.copy(blocks, 0, b, JAVA_BYTE, 0, (int) bBytes);
+			MemorySegment v = variantsLen == 0 ? MemorySegment.NULL : tmp.allocate(NativeBridge.MODEL_VARIANT, variantsLen);
+			if (variantsLen > 0) MemorySegment.copy(variants, 0, v, JAVA_BYTE, 0, (int) vBytes);
+			MemorySegment q = quadsLen == 0 ? MemorySegment.NULL : tmp.allocate(NativeBridge.MODEL_QUAD, quadsLen);
+			if (quadsLen > 0) MemorySegment.copy(quads, 0, q, JAVA_BYTE, 0, (int) qBytes);
+			boolean ok = nb.storeSetModels(store, b, blocksLen, v, variantsLen, q, quadsLen);
+			modelsLoaded = ok;
+			return ok;
+		}
+	}
+
+	public boolean modelsLoaded() {
+		return modelsLoaded;
+	}
+
+	/** Calling thread's reusable off-heap meshing buffers. */
+	public MeshBuffers meshBuffers() {
+		return meshBuffers.get();
+	}
+
+	/**
+	 * Meshes section {@code (sx, sy, sz)} using the calling thread's {@code bufs}.
+	 * Automatically grows buffers and retries once if output overflowed.
+	 * Returns null when the section is missing, no models are loaded, or the call fails.
+	 */
+	public MeshResult meshSection(int sx, int sy, int sz, boolean ao, boolean cutoutLeaves,
+			float[] cardinalLight, MeshBuffers bufs) {
+		if (!modelsLoaded) return null;
+		MemorySegment p = bufs.params;
+		p.set(JAVA_INT, 0, sx);
+		p.set(JAVA_INT, 4, sy);
+		p.set(JAVA_INT, 8, sz);
+		p.set(JAVA_INT, 12, (ao ? 1 : 0) | (cutoutLeaves ? 2 : 0));
+		for (int i = 0; i < 6; i++) {
+			p.set(JAVA_FLOAT, 16L + i * 4L, cardinalLight[i]);
+		}
+
+		long t0 = System.nanoTime();
+		long lbSize = bufs.lightBytes.byteSize();
+		storeLock.readLock().lock();
+		try {
+			if (closed) return null;
+			for (int attempt = 0; attempt < 2; attempt++) {
+				if (!nb.meshSection(store, p, bufs.lightLayers, bufs.lightBytes, lbSize, bufs.bufDesc, bufs.outDesc)) {
+					meshFallbacks.increment();
+					return null;
+				}
+				int qCount = bufs.outDesc.get(JAVA_INT, 0);
+				int fCount = bufs.outDesc.get(JAVA_INT, 4);
+				int eCount = bufs.outDesc.get(JAVA_INT, 8);
+				int flags = bufs.outDesc.get(JAVA_INT, 12);
+				long vis = bufs.outDesc.get(JAVA_LONG, 16);
+				if ((flags & (NativeBridge.MESH_FLAG_SECTION_MISSING | NativeBridge.MESH_FLAG_NO_MODELS)) != 0) {
+					meshFallbacks.increment();
+					return null;
+				}
+				if ((flags & NativeBridge.MESH_FLAG_OVERFLOW) != 0) {
+					if (attempt == 0 && bufs.ensureCapacity(qCount, fCount, eCount)) continue;
+					meshFallbacks.increment();
+					return null;
+				}
+				long dt = System.nanoTime() - t0;
+				meshCalls.increment();
+				meshRustNanos.add(dt);
+				meshQuads.add(qCount);
+				meshFallbackBlocks.add(fCount);
+				return new MeshResult(qCount, fCount, eCount, vis, dt);
+			}
+			meshFallbacks.increment();
+			return null;
+		} finally {
+			storeLock.readLock().unlock();
+		}
+	}
+
+	public void recordEmitNanos(long nanos) {
+		meshEmitNanos.add(nanos);
+	}
+
+	public MeshStats meshStats() {
+		long calls = meshCalls.sum();
+		return new MeshStats(calls, meshFallbacks.sum(), calls == 0 ? 0 : meshRustNanos.sum() / calls,
+				calls == 0 ? 0 : meshEmitNanos.sum() / calls, meshQuads.sum(), meshFallbackBlocks.sum());
+	}
+
+	public void resetMeshStats() {
+		meshCalls.reset();
+		meshFallbacks.reset();
+		meshRustNanos.reset();
+		meshEmitNanos.reset();
+		meshQuads.reset();
+		meshFallbackBlocks.reset();
+	}
+
+	public record MeshResult(int quadCount, int fallbackCount, int entityCount, long visibility, long rustNanos) {}
+
+	public record MeshStats(long calls, long fallbacks, long avgRustNanos, long avgEmitNanos, long quads, long fallbackBlocks) {}
 
 	/**
 	 * Looks up block states at world positions ({@code xyz} holds x, y, z triples).
@@ -323,11 +483,17 @@ public final class PyriteCore implements AutoCloseable {
 
 	@Override
 	public void close() {
-		if (closed) return;
-		closed = true;
-		nb.storeFree(store);
-		wireArena.close();
-		arena.close();
+		storeLock.writeLock().lock();
+		try {
+			if (closed) return;
+			closed = true;
+			modelsLoaded = false;
+			nb.storeFree(store);
+			wireArena.close();
+			arena.close();
+		} finally {
+			storeLock.writeLock().unlock();
+		}
 	}
 
 	public record Stats(long sections, long nativeBytes, long estJavaBytes, long jobsSubmitted, long jobsCompleted,
