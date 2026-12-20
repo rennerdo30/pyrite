@@ -1,6 +1,7 @@
 /target
-/mod/build
 /mod/.gradle
+/mod/build
 /mod/run
+/mod/*/build
+/mod/*/run
 *.dll
-

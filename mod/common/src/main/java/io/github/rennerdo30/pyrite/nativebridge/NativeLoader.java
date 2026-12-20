@@ -1,4 +1,4 @@
-package io.github.rennerdo30.pyrite;
+package io.github.rennerdo30.pyrite.nativebridge;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -9,12 +9,12 @@ import java.security.MessageDigest;
 import java.util.HexFormat;
 
 /** Extracts the bundled native library into a content-addressed folder. */
-final class NativeLoader {
+public final class NativeLoader {
 	private static final String RESOURCE = "/natives/windows-x86_64/pyrite_native.dll";
 
 	private NativeLoader() {}
 
-	static Path extract(Path baseDir) throws Exception {
+	public static Path extract(Path baseDir) throws Exception {
 		String os = System.getProperty("os.name", "").toLowerCase();
 		String arch = System.getProperty("os.arch", "");
 		if (!os.contains("win") || !(arch.equals("amd64") || arch.equals("x86_64"))) {

@@ -68,10 +68,24 @@ impl PackedSection {
                 None => Err(SectionError::EmptyPalette),
             };
         }
+        Self::from_parts(bits, palette.to_vec(), data.to_vec())
+    }
+
+    /// Like [`PackedSection::new`] but takes ownership of the buffers.
+    pub fn from_parts(bits: u32, palette: Vec<BlockStateId>, data: Vec<u64>) -> Result<Self, SectionError> {
+        if bits > 32 {
+            return Err(SectionError::BadBits);
+        }
+        if bits == 0 {
+            return match palette.first() {
+                Some(&s) => Ok(Self::single(s)),
+                None => Err(SectionError::EmptyPalette),
+            };
+        }
         if data.len() != packed_len(bits) {
             return Err(SectionError::BadDataLen);
         }
-        let s = Self { bits, palette: palette.to_vec(), data: data.to_vec() };
+        let s = Self { bits, palette, data };
         if !s.palette.is_empty() {
             let n = s.palette.len() as u32;
             if (0..SECTION_VOLUME).any(|i| s.raw(i) >= n) {
@@ -102,8 +116,10 @@ impl PackedSection {
         Self { bits, palette, data }
     }
 
+    /// Raw stored value at a block index: a palette index, or a global id in
+    /// direct mode. Must not be called on single-value sections.
     #[inline]
-    fn raw(&self, i: usize) -> u32 {
+    pub(crate) fn raw(&self, i: usize) -> u32 {
         let per_long = (64 / self.bits) as usize;
         let word = self.data[i / per_long];
         let shift = (i % per_long) as u32 * self.bits;
@@ -132,6 +148,10 @@ impl PackedSection {
 
     pub fn palette(&self) -> &[BlockStateId] {
         &self.palette
+    }
+
+    pub fn data(&self) -> &[u64] {
+        &self.data
     }
 
     /// Heap bytes held by this section.

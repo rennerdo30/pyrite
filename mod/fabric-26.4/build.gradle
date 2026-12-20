@@ -1,0 +1,72 @@
+// Adapter for Fabric on Minecraft 26.4.x. Everything game-version specific
+// lives in this project; copy it to add another version.
+plugins {
+	id 'net.fabricmc.fabric-loom'
+}
+
+base {
+	archivesName = "pyrite-fabric-${project.minecraft_version}"
+}
+
+def common = project(':common')
+
+loom {
+	runs {
+		client {
+			vmArg '--enable-native-access=ALL-UNNAMED'
+		}
+		// Scripted check against a local server: gradlew :fabric-26.4:runAutotest
+		// [-Pserver=host:port] [-Phops=4]. The player needs /gamemode and /tp rights.
+		autotest {
+			client()
+			configName = 'Pyrite autotest'
+			runDir = 'run'
+			vmArg '--enable-native-access=ALL-UNNAMED'
+			property 'pyrite.autotest', (project.findProperty('hops') ?: '4').toString()
+			programArgs '--quickPlayMultiplayer', (project.findProperty('server') ?: '127.0.0.1:25599').toString(),
+					'--username', 'PyriteDev'
+		}
+	}
+}
+
+dependencies {
+	minecraft "com.mojang:minecraft:${project.minecraft_version}"
+	implementation "net.fabricmc:fabric-loader:${project.loader_version}"
+	implementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_api_version}"
+	implementation common
+}
+
+tasks.named('processResources') {
+	def version = project.version
+	def mc = project.minecraft_version
+	inputs.property 'version', version
+	inputs.property 'mc', mc
+	filesMatching('fabric.mod.json') {
+		expand 'version': version, 'mc': mc
+	}
+}
+
+// Bundle the version-neutral classes and the native library into the mod jar.
+tasks.named('jar') {
+	dependsOn common.tasks.named('classes')
+	from(common.sourceSets.main.output)
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = project.java_release as int
+	it.options.encoding = 'UTF-8'
+}
+
+// Copy the built jar into a Prism Launcher instance for manual testing:
+// gradlew :fabric-26.4:deployPrism [-PprismInstance=<instance dir>]
+// (default: %APPDATA%/PrismLauncher/instances/Pyrite)
+tasks.register('deployPrism', Copy) {
+	dependsOn tasks.named('jar')
+	def inst = project.findProperty('prismInstance') ?: "${System.getenv('APPDATA')}/PrismLauncher/instances/Pyrite"
+	from(tasks.named('jar'))
+	into("${inst}/minecraft/mods")
+	doFirst {
+		// Replace older pyrite jars, leave every other mod alone.
+		project.delete(fileTree("${inst}/minecraft/mods") { include 'pyrite-*.jar' })
+	}
+}

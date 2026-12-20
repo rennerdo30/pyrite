@@ -12,7 +12,94 @@
 /**
  * ABI version checked by the Java side at load time.
  */
-#define PYRITE_ABI_VERSION 1
+#define PYRITE_ABI_VERSION 2
+
+/**
+ * `pyrite_section_put_wire` error: null pointer or bad store.
+ */
+#define PYRITE_ERR_ARG -1
+
+/**
+ * `pyrite_section_put_wire` error: malformed container bytes.
+ */
+#define PYRITE_ERR_WIRE -2
+
+/**
+ * Byte offset of the producer index.
+ */
+#define PYRITE_QUEUE_TAIL_OFFSET 0
+
+/**
+ * Byte offset of the consumer index.
+ */
+#define PYRITE_QUEUE_HEAD_OFFSET 64
+
+/**
+ * Byte offset of the first record.
+ */
+#define PYRITE_QUEUE_HEADER_SIZE 128
+
+typedef struct PyriteStore PyriteStore;
+
+/**
+ * Where the result queue lives. See `ring.rs` for the protocol.
+ */
+typedef struct PyriteQueueInfo {
+  uint8_t *base;
+  uint64_t byte_size;
+  uint32_t capacity;
+  uint32_t record_size;
+} PyriteQueueInfo;
+
+/**
+ * Counters reported to Java.
+ */
+typedef struct PyriteStats {
+  /**
+   * Sections currently mirrored.
+   */
+  uint64_t sections;
+  /**
+   * Bytes held by Rust for those sections (data, palettes, map entries).
+   */
+  uint64_t native_bytes;
+  /**
+   * Estimate of what the client keeps on the Java heap for the same sections.
+   */
+  uint64_t est_java_bytes;
+  /**
+   * Mask jobs submitted / finished.
+   */
+  uint64_t jobs_submitted;
+  uint64_t jobs_completed;
+  /**
+   * Bytes of the result queue.
+   */
+  uint64_t queue_bytes;
+} PyriteStats;
+
+/**
+ * One mask result. `flags`: bit 0 empty (all air), bit 1 full (all opaque),
+ * bit 2 computed without a state flag table.
+ */
+typedef struct PyriteSectionResult {
+  int32_t x;
+  int32_t y;
+  int32_t z;
+  uint16_t air;
+  uint16_t opaque;
+  uint8_t face_full;
+  uint8_t flags;
+  uint16_t reserved;
+  /**
+   * Sequence number of the put that produced this result.
+   */
+  uint32_t seq;
+  /**
+   * Face-to-face visibility bits (`a + b * 6`).
+   */
+  uint64_t visibility;
+} PyriteSectionResult;
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,12 +125,108 @@ size_t pyrite_version(uint8_t *buf, size_t cap);
 void pyrite_noop(void);
 
 /**
- * Sums `len` longs. Used to measure downcall cost with an off-heap argument.
+ * Sums `len` longs. Used to measure downcall cost with a memory argument.
  *
  * # Safety
  * `ptr` must point to `len` readable `i64`s, or `len` must be 0.
  */
 int64_t pyrite_sum_i64(const int64_t *ptr, size_t len);
+
+/**
+ * Creates a section store with a result queue of at least `queue_capacity`
+ * records (rounded up to a power of two). Free with `pyrite_store_free`.
+ */
+struct PyriteStore *pyrite_store_new(uint32_t queue_capacity);
+
+/**
+ * Stops the worker and frees the store. The queue memory is invalid afterwards.
+ *
+ * # Safety
+ * `store` must come from `pyrite_store_new` and not be used again.
+ */
+void pyrite_store_free(struct PyriteStore *store);
+
+/**
+ * Describes the result queue.
+ *
+ * # Safety
+ * `store` must be a live store and `out` writable.
+ */
+bool pyrite_store_queue(const struct PyriteStore *store, struct PyriteQueueInfo *out);
+
+/**
+ * Sets per-block-state flags (bit 0 air, bit 1 opaque), indexed by registry id.
+ *
+ * # Safety
+ * `flags` must point to `len` readable bytes.
+ */
+void pyrite_store_set_state_flags(const struct PyriteStore *store,
+                                  const uint8_t *flags,
+                                  size_t len);
+
+/**
+ * Mirrors section `(x, y, z)` (section coordinates) from the network encoding
+ * of its block-state container, then queues a mask job. Returns the put
+ * sequence number (> 0) or a negative `PYRITE_ERR_*` code.
+ *
+ * # Safety
+ * `bytes` must point to `len` readable bytes.
+ */
+int64_t pyrite_section_put_wire(const struct PyriteStore *store,
+                                int32_t x,
+                                int32_t y,
+                                int32_t z,
+                                const uint8_t *bytes,
+                                size_t len,
+                                uint32_t max_indirect_bits);
+
+/**
+ * Drops sections `(x, min_y..min_y+count, z)`.
+ *
+ * # Safety
+ * `store` must be null or a live store.
+ */
+void pyrite_section_remove_column(const struct PyriteStore *store,
+                                  int32_t x,
+                                  int32_t z,
+                                  int32_t min_y,
+                                  uint32_t count);
+
+/**
+ * Drops all sections. Returns the last put sequence issued before the clear.
+ *
+ * # Safety
+ * `store` must be null or a live store.
+ */
+uint32_t pyrite_store_clear(const struct PyriteStore *store);
+
+/**
+ * Looks up `n` block positions (`xyz` holds `3 * n` ints) and writes their
+ * state ids to `out` (`u32::MAX` when not mirrored). Returns how many were found.
+ *
+ * # Safety
+ * `xyz` must hold `3 * n` ints and `out` must hold `n` writable u32s.
+ */
+size_t pyrite_store_sample(const struct PyriteStore *store,
+                           const int32_t *xyz,
+                           size_t n,
+                           uint32_t *out);
+
+/**
+ * Mask jobs not yet finished.
+ *
+ * # Safety
+ * `store` must be null or a live store.
+ */
+uint64_t pyrite_store_pending(const struct PyriteStore *store);
+
+/**
+ * Writes counters to `out`.
+ *
+ * # Safety
+ * `store` must be a live store and `out` writable.
+ */
+bool pyrite_store_stats(const struct PyriteStore *store, struct PyriteStats *out);
 
 #ifdef __cplusplus
 }  // extern "C"

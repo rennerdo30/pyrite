@@ -9,11 +9,14 @@
   "license": "MIT OR Apache-2.0",
   "environment": "client",
   "entrypoints": {
-    "client": ["io.github.rennerdo30.pyrite.PyriteMod"]
+    "client": ["io.github.rennerdo30.pyrite.fabric.PyriteClient"]
   },
+  "mixins": [
+    { "config": "pyrite.mixins.json", "environment": "client" }
+  ],
   "depends": {
     "fabricloader": ">=0.20.1",
-    "minecraft": "~26.4.1",
+    "minecraft": "~${mc}",
     "java": ">=25",
     "fabric-api": "*"
   }

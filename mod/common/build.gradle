@@ -1,0 +1,67 @@
+// Version-neutral Java side of pyrite. Must not depend on game classes so that
+// every per-version adapter can reuse it unchanged. Targets Java 22, the first
+// release with final FFM.
+plugins {
+	id 'java-library'
+}
+
+def repoRoot = rootDir.parentFile
+def nativeName = 'pyrite_native.dll'
+def nativeOut = layout.buildDirectory.dir('generated/natives')
+
+repositories {
+	mavenCentral()
+}
+
+// Build the Rust cdylib and bundle it as a resource.
+def cargoBuild = tasks.register('cargoBuild', Exec) {
+	workingDir = repoRoot
+	commandLine 'cargo', 'build', '-p', 'pyrite-native', '--release'
+	inputs.files(fileTree("${repoRoot}/crates") { exclude '**/target/**' })
+	inputs.file("${repoRoot}/Cargo.toml")
+	outputs.file("${repoRoot}/target/release/${nativeName}")
+}
+
+def copyNative = tasks.register('copyNative', Copy) {
+	dependsOn cargoBuild
+	from("${repoRoot}/target/release/${nativeName}")
+	into(nativeOut.map { it.dir('natives/windows-x86_64') })
+}
+
+sourceSets {
+	main {
+		resources.srcDir(nativeOut)
+	}
+	jmh {
+		java.srcDir 'src/jmh/java'
+		compileClasspath += main.output
+		runtimeClasspath += main.output
+	}
+}
+
+dependencies {
+	// Shipped by the game on every version; not bundled.
+	compileOnly "it.unimi.dsi:fastutil:${project.fastutil_version}"
+
+	jmhImplementation "org.openjdk.jmh:jmh-core:${project.jmh_version}"
+	jmhAnnotationProcessor "org.openjdk.jmh:jmh-generator-annprocess:${project.jmh_version}"
+}
+
+tasks.named('processResources') {
+	dependsOn copyNative
+}
+
+tasks.withType(JavaCompile).configureEach {
+	it.options.release = 22
+	it.options.encoding = 'UTF-8'
+}
+
+// FFM call-cost microbenchmark: gradlew :common:jmh [-PjmhArgs="..."]
+tasks.register('jmh', JavaExec) {
+	dependsOn copyNative, tasks.named('jmhClasses')
+	classpath = sourceSets.jmh.runtimeClasspath
+	mainClass = 'org.openjdk.jmh.Main'
+	jvmArgs '--enable-native-access=ALL-UNNAMED'
+	systemProperty 'pyrite.native', "${repoRoot}/target/release/${nativeName}"
+	args((project.findProperty('jmhArgs') ?: '-f 1 -wi 3 -i 5 -w 1s -r 1s').toString().split(' ').toList())
+}

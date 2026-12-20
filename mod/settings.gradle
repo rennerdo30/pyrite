@@ -7,6 +7,14 @@ pluginManagement {
 		mavenCentral()
 		gradlePluginPortal()
 	}
+	plugins {
+		id 'net.fabricmc.fabric-loom' version "${loom_version}"
+	}
 }
 
 rootProject.name = 'pyrite'
+
+// Version-neutral Java: FFM bindings, mirror bookkeeping, result queue. No game classes.
+include 'common'
+// One thin adapter per supported game version + loader.
+include 'fabric-26.4'

@@ -9,6 +9,6 @@ Read the shared workspace rules first if you have them; these are repo-specific.
 - Game-version-specific code stays in `mod/`. `pyrite-core` has no FFI and no game types.
 - Build: `cargo test -p pyrite-core`, `cargo build -p pyrite-native --release`,
   `mod/gradlew build` with `JAVA_HOME` pointing at a JDK 25 (per process).
-- FFM call-cost bench: `mod/gradlew jmh`. Rust bench: `cargo bench -p pyrite-bench`.
+- FFM call-cost bench: `mod/gradlew :common:jmh`. Rust bench: `cargo bench -p pyrite-bench`.
 - Benchmark numbers and evidence never go in the repo; keep them in an external reports folder.
 - Public repo: no private paths, credentials or trademarks beyond nominative use.
