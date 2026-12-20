@@ -60,7 +60,7 @@ typedef struct PyriteStats {
    */
   uint64_t sections;
   /**
-   * Bytes held by Rust for those sections (data, palettes, map entries).
+   * Bytes held by Rust for those sections (columns, slots, data, palettes).
    */
   uint64_t native_bytes;
   /**

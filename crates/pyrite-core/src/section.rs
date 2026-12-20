@@ -31,15 +31,21 @@ fn mask(bits: u32) -> u64 {
     if bits >= 64 { u64::MAX } else { 1u64.wrapping_shl(bits) - 1 }
 }
 
-/// A paletted section owned by Rust.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Storage {
+    Uniform(BlockStateId),
+    Paletted { bits: u8, palette: Box<[BlockStateId]>, data: Box<[u64]> },
+    Direct { bits: u8, data: Box<[u64]> },
+}
+
+/// A paletted section owned by Rust, shrunk to exact size with inline uniform
+/// storage (zero heap allocation when a section holds a single state).
 ///
 /// `bits == 0` means single-value: `palette[0]` fills the whole section.
 /// When `palette` is empty the packed values are global ids (direct mode).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackedSection {
-    bits: u32,
-    palette: Vec<BlockStateId>,
-    data: Vec<u64>,
+    storage: Storage,
 }
 
 /// Why a section could not be built.
@@ -54,7 +60,7 @@ pub enum SectionError {
 impl PackedSection {
     /// Section filled with one state.
     pub fn single(state: BlockStateId) -> Self {
-        Self { bits: 0, palette: vec![state], data: Vec::new() }
+        Self { storage: Storage::Uniform(state) }
     }
 
     /// Build from client data. Validates sizes and every palette index.
@@ -71,7 +77,8 @@ impl PackedSection {
         Self::from_parts(bits, palette.to_vec(), data.to_vec())
     }
 
-    /// Like [`PackedSection::new`] but takes ownership of the buffers.
+    /// Like [`PackedSection::new`] but takes ownership of the buffers and
+    /// shrinks them to exact length.
     pub fn from_parts(bits: u32, palette: Vec<BlockStateId>, data: Vec<u64>) -> Result<Self, SectionError> {
         if bits > 32 {
             return Err(SectionError::BadBits);
@@ -85,9 +92,18 @@ impl PackedSection {
         if data.len() != packed_len(bits) {
             return Err(SectionError::BadDataLen);
         }
-        let s = Self { bits, palette, data };
-        if !s.palette.is_empty() {
-            let n = s.palette.len() as u32;
+        let storage = if palette.is_empty() {
+            Storage::Direct { bits: bits as u8, data: data.into_boxed_slice() }
+        } else {
+            Storage::Paletted {
+                bits: bits as u8,
+                palette: palette.into_boxed_slice(),
+                data: data.into_boxed_slice(),
+            }
+        };
+        let s = Self { storage };
+        if let Storage::Paletted { palette, .. } = &s.storage {
+            let n = palette.len() as u32;
             if (0..SECTION_VOLUME).any(|i| s.raw(i) >= n) {
                 return Err(SectionError::PaletteIndexOutOfRange);
             }
@@ -113,27 +129,51 @@ impl PackedSection {
         }
         let bits = (32 - (palette.len() as u32 - 1).leading_zeros()).max(4);
         let data = pack(bits, &idx);
-        Self { bits, palette, data }
+        Self {
+            storage: Storage::Paletted {
+                bits: bits as u8,
+                palette: palette.into_boxed_slice(),
+                data: data.into_boxed_slice(),
+            },
+        }
     }
 
     /// Raw stored value at a block index: a palette index, or a global id in
     /// direct mode. Must not be called on single-value sections.
     #[inline]
     pub(crate) fn raw(&self, i: usize) -> u32 {
-        let per_long = (64 / self.bits) as usize;
-        let word = self.data[i / per_long];
-        let shift = (i % per_long) as u32 * self.bits;
-        (word.wrapping_shr(shift) & mask(self.bits)) as u32
+        let (bits, data) = match &self.storage {
+            Storage::Uniform(_) => return 0,
+            Storage::Paletted { bits, data, .. } => (*bits as u32, data),
+            Storage::Direct { bits, data } => (*bits as u32, data),
+        };
+        let per_long = (64 / bits) as usize;
+        let word = data[i / per_long];
+        let shift = (i % per_long) as u32 * bits;
+        (word.wrapping_shr(shift) & mask(bits)) as u32
     }
 
     /// State at a block index.
     #[inline]
     pub fn get_index(&self, i: usize) -> BlockStateId {
-        if self.bits == 0 {
-            return self.palette[0];
+        match &self.storage {
+            Storage::Uniform(s) => *s,
+            Storage::Paletted { bits, palette, data } => {
+                let b = *bits as u32;
+                let per_long = (64 / b) as usize;
+                let word = data[i / per_long];
+                let shift = (i % per_long) as u32 * b;
+                let idx = (word.wrapping_shr(shift) & mask(b)) as usize;
+                palette[idx]
+            }
+            Storage::Direct { bits, data } => {
+                let b = *bits as u32;
+                let per_long = (64 / b) as usize;
+                let word = data[i / per_long];
+                let shift = (i % per_long) as u32 * b;
+                (word.wrapping_shr(shift) & mask(b)) as u32
+            }
         }
-        let v = self.raw(i);
-        if self.palette.is_empty() { v } else { self.palette[v as usize] }
     }
 
     /// State at local coordinates.
@@ -142,21 +182,87 @@ impl PackedSection {
         self.get_index(block_index(x, y, z))
     }
 
+    /// True if the entire section holds a single state.
+    #[inline]
+    pub fn is_uniform(&self) -> bool {
+        matches!(self.storage, Storage::Uniform(_))
+    }
+
+    /// The single state if this section is uniform, else `None`.
+    #[inline]
+    pub fn uniform_state(&self) -> Option<BlockStateId> {
+        match self.storage {
+            Storage::Uniform(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Unpacks all 4096 block states into `out` without per-block division.
+    pub fn unpack_all(&self, out: &mut [BlockStateId; SECTION_VOLUME]) {
+        match &self.storage {
+            Storage::Uniform(s) => out.fill(*s),
+            Storage::Paletted { bits, palette, data } => {
+                let b = *bits as u32;
+                let per_long = (64 / b) as usize;
+                let m = mask(b);
+                let mut i = 0usize;
+                for &word in data.iter() {
+                    let mut w = word;
+                    let end = (i + per_long).min(SECTION_VOLUME);
+                    while i < end {
+                        out[i] = palette[(w & m) as usize];
+                        w = w.wrapping_shr(b);
+                        i += 1;
+                    }
+                }
+            }
+            Storage::Direct { bits, data } => {
+                let b = *bits as u32;
+                let per_long = (64 / b) as usize;
+                let m = mask(b);
+                let mut i = 0usize;
+                for &word in data.iter() {
+                    let mut w = word;
+                    let end = (i + per_long).min(SECTION_VOLUME);
+                    while i < end {
+                        out[i] = (w & m) as BlockStateId;
+                        w = w.wrapping_shr(b);
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
+
     pub fn bits(&self) -> u32 {
-        self.bits
+        match &self.storage {
+            Storage::Uniform(_) => 0,
+            Storage::Paletted { bits, .. } | Storage::Direct { bits, .. } => *bits as u32,
+        }
     }
 
     pub fn palette(&self) -> &[BlockStateId] {
-        &self.palette
+        match &self.storage {
+            Storage::Uniform(s) => std::slice::from_ref(s),
+            Storage::Paletted { palette, .. } => palette,
+            Storage::Direct { .. } => &[],
+        }
     }
 
     pub fn data(&self) -> &[u64] {
-        &self.data
+        match &self.storage {
+            Storage::Uniform(_) => &[],
+            Storage::Paletted { data, .. } | Storage::Direct { data, .. } => data,
+        }
     }
 
-    /// Heap bytes held by this section.
+    /// Heap bytes held directly by this section's palette and packed longs.
     pub fn heap_bytes(&self) -> usize {
-        self.palette.capacity() * 4 + self.data.capacity() * 8
+        match &self.storage {
+            Storage::Uniform(_) => 0,
+            Storage::Paletted { palette, data, .. } => palette.len() * 4 + data.len() * 8,
+            Storage::Direct { data, .. } => data.len() * 8,
+        }
     }
 }
 
@@ -197,7 +303,7 @@ mod tests {
         for i in 0..SECTION_VOLUME {
             assert_eq!(s.get_index(i), states[i]);
         }
-        let again = PackedSection::new(s.bits, &s.palette, &s.data).unwrap();
+        let again = PackedSection::new(s.bits(), s.palette(), s.data()).unwrap();
         assert_eq!(again, s);
     }
 
@@ -210,11 +316,42 @@ mod tests {
 
     #[test]
     fn single_and_errors() {
-        assert_eq!(PackedSection::new(0, &[42], &[]).unwrap().get(1, 2, 3), 42);
+        let u = PackedSection::new(0, &[42], &[]).unwrap();
+        assert_eq!(u.get(1, 2, 3), 42);
+        assert!(u.is_uniform());
+        assert_eq!(u.uniform_state(), Some(42));
+        assert_eq!(u.heap_bytes(), 0);
         assert_eq!(PackedSection::new(0, &[], &[]), Err(SectionError::EmptyPalette));
         assert_eq!(PackedSection::new(4, &[1], &[0; 10]), Err(SectionError::BadDataLen));
         let bad = pack(4, &[3; SECTION_VOLUME]);
         assert_eq!(PackedSection::new(4, &[1, 2], &bad), Err(SectionError::PaletteIndexOutOfRange));
+    }
+
+    #[test]
+    fn unpack_all_matches_get_index() {
+        let mut buf = Box::new([0u32; SECTION_VOLUME]);
+
+        // Uniform
+        let u = PackedSection::single(77);
+        u.unpack_all(&mut buf);
+        assert!(buf.iter().all(|&v| v == 77));
+
+        // 4-bit, 5-bit (non-power-of-two, partial last long), 6-bit paletted
+        for count in [12u32, 24u32, 37u32] {
+            let mut states = Box::new([0u32; SECTION_VOLUME]);
+            for (i, v) in states.iter_mut().enumerate() {
+                *v = ((i * 7919) % count as usize) as u32 + 1;
+            }
+            let s = PackedSection::from_states(&states);
+            s.unpack_all(&mut buf);
+            assert_eq!(*buf, *states);
+        }
+
+        // Direct 15-bit
+        let vals: Vec<u32> = (0..SECTION_VOLUME as u32).map(|i| i * 3 % 20000).collect();
+        let d = PackedSection::new(15, &[], &pack(15, &vals)).unwrap();
+        d.unpack_all(&mut buf);
+        assert_eq!(&buf[..], &vals[..]);
     }
 
     /// Fixture: one long holding indices 0..16 at 4 bits, as the client writes it.
